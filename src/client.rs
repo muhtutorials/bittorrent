@@ -1,13 +1,14 @@
+use crate::db::FileDB;
 use crate::ipc::ipc_server;
-use crate::state::State;
-use crate::torrent::Metadata;
+use crate::state::{State, TorrentHandle};
 use crate::tracker::tracker_queries_task;
-use crate::{Torrent, db::FileDB};
+use crate::{Torrent, TorrentSnapshot};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::spawn;
 use tokio::sync::mpsc::channel;
 
 pub struct Client {
@@ -20,13 +21,17 @@ impl Client {
     pub async fn new() -> anyhow::Result<Self> {
         let db = FileDB::open(PathBuf::from("db.json")).await?;
         let id = db.id();
-        let meta_list: Vec<Metadata> = serde_json::from_slice(db.data())?;
-        let mut torrents = HashMap::with_capacity(meta_list.len());
-        for meta in meta_list {
+        let snapshot_list: Vec<TorrentSnapshot> = serde_json::from_slice(db.data())?;
+        let mut torrents = HashMap::with_capacity(snapshot_list.len());
+        for snapshot in snapshot_list {
             // TODO: not sure about the size
             let (tx, rx) = channel(1024);
-            let torrent = Torrent::new(meta, rx);
-            torrents.insert(meta.info_hash, torrent);
+            let torrent_handle = TorrentHandle {
+                announce_url: snapshot.dot_torrent.announce.clone(),
+                tx: tx.clone(),
+            };
+            torrents.insert(snapshot.info_hash, torrent_handle);
+            spawn(async move { Torrent::new(snapshot.into_state(), tx, rx).run().await });
         }
         let state = State::new(id, torrents);
         let listener = connect_to_available_port(6881, 9).await?;

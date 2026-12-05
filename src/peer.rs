@@ -1,22 +1,194 @@
 use crate::BLOCK_SIZE;
 use crate::bit_vec::BitVec;
-use crate::torrent::TorrentMessage;
+use crate::torrent::{PeerHandle, TorrentMessage};
 use anyhow::Context;
 use bytes::{Buf, BufMut, BytesMut};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use kanal::{AsyncReceiver, AsyncSender};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::net::SocketAddrV4;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::select;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{select, spawn};
 use tokio_util::codec::{Decoder, Encoder, Framed};
+use tokio_util::sync::CancellationToken;
 
-pub(crate) struct Peer {
+pub(crate) async fn peer_from_addr(
+    addr: SocketAddrV4,
+    info_hash: [u8; 20],
+    bit_field: Arc<Mutex<BitVec>>,
+    tor_tx: Sender<TorrentMessage>,
+    permit: OwnedSemaphorePermit,
+) -> anyhow::Result<()> {
+    let mut conn = TcpStream::connect(addr).await.context("connect to peer")?;
+    let mut handshake = Handshake::new(info_hash, *b"00112233445566778899");
+    // Safety: Handshake is POD with repr(C)
+    let handshake_bytes = handshake.as_bytes_mut();
+    conn.write_all(handshake_bytes)
+        .await
+        .context("write handshake")?;
+    conn.read_exact(handshake_bytes)
+        .await
+        .context("read handshake")?;
+    let handshake = Handshake::ref_from_bytes(handshake_bytes);
+    anyhow::ensure!(handshake.length == 19);
+    anyhow::ensure!(handshake.bittorrent == *b"BitTorrent protocol");
+    let (sink, mut stream) = Framed::new(conn, MessageFramer).split();
+    let msg = stream
+        .next()
+        .await
+        .expect("peer always sends a bitfield")
+        .context("peer message was invalid")?;
+    anyhow::ensure!(msg.typ == MessageType::Bitfield);
+    let addr_clone = addr.clone();
+    let (peer_tx, peer_rx) = channel(32);
+    let peer_tx_clone = peer_tx.clone();
+    // TODO: what buffer size should be here?
+    let (choke_tx, choke_rx) = channel(16);
+    let (permit_tx, permit_rx) = channel(32);
+    let tor_rx_clone1 = tor_tx.clone();
+    let tor_rx_clone2 = tor_tx.clone();
+    let token = CancellationToken::new();
+    let token_clone = token.clone();
+    // Connection permit is cloned into two "parts" so that it's
+    // only dropped when both writer and reader threads exit.
+    let permit = Arc::new(permit);
+    let permit_clone = Arc::clone(&permit);
+    spawn(async move {
+        PeerSender::new(
+            addr,
+            sink,
+            peer_rx,
+            choke_rx,
+            permit_tx,
+            tor_rx_clone1,
+            token,
+            permit,
+        )
+        .run()
+        .await;
+    });
+    spawn(async move {
+        PeerReceiver::new(
+            addr_clone,
+            stream,
+            permit_rx,
+            peer_tx,
+            choke_tx,
+            tor_rx_clone2,
+            token_clone,
+            permit_clone,
+        )
+        .run()
+        .await;
+    });
+    tor_tx.send(TorrentMessage::AddPeer(PeerHandle {
+        addr,
+        bit_field: BitVec::from_vec(msg.payload),
+        tx: peer_tx_clone,
+    }));
+    Ok(())
+}
+
+pub(crate) struct PeerSender {
+    addr: SocketAddrV4,
+    sink: SplitSink<Framed<TcpStream, MessageFramer>, Message>,
+    rx: Receiver<PeerMessage>,
+    choke_rx: Receiver<ChokeCmd>,
+    permit_tx: Sender<(u64, OwnedSemaphorePermit)>,
+    tor_tx: Sender<TorrentMessage>,
+    c_tok: CancellationToken,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+    sem: Semaphore,
+    choked: bool,
+}
+
+impl PeerSender {
+    fn new(
+        addr: SocketAddrV4,
+        sink: SplitSink<Framed<TcpStream, MessageFramer>, Message>,
+        rx: Receiver<PeerMessage>,
+        choke_rx: Receiver<ChokeCmd>,
+        permit_tx: Sender<(u64, OwnedSemaphorePermit)>,
+        tor_tx: Sender<TorrentMessage>,
+        c_tok: CancellationToken,
+        conn_permit: Arc<OwnedSemaphorePermit>,
+    ) -> Self {
+        Self {
+            addr,
+            sink,
+            rx,
+            choke_rx,
+            permit_tx,
+            tor_tx,
+            c_tok,
+            conn_permit,
+            sem: Semaphore::new(32),
+            choked: true,
+        }
+    }
+
+    async fn run(&mut self) {
+        loop {
+            select! {
+                // TODO: if choked reply somehow
+                msg = self.rx.recv(), if !self.choked => {
+                    match msg {
+                        Some(msg) => {
+                            match msg {
+                                PeerMessage::Block {piece_size, n_blocks, piece_i, block_i } => {
+                                    let block_size = if block_i == n_blocks - 1 {
+                                        piece_size % BLOCK_SIZE
+                                    } else {
+                                        BLOCK_SIZE
+                                    } as u32;
+                                    let mut req = PieceRequest::new(piece_i as u32, block_i as u32, block_size);
+                                    let payload = Vec::from(req.as_bytes_mut());
+                                    let msg = Message {
+                                        typ: MessageType::Request,
+                                        payload,
+                                    };
+                                    if let Err(e) = self.sink.send(msg).await {
+                                        match e.kind() {
+                                            // TODO: not completely clear which error should be retried
+                                            // and which should drop the peer
+                                            ErrorKind::Interrupted
+                                                | ErrorKind::TimedOut
+                                                | ErrorKind::WouldBlock
+                                                | ErrorKind::WriteZero => {
+                                            }
+                                            _ => {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                cmd = self.choke_rx.recv() => {
+                    match cmd {
+                        Some(ChokeCmd::Choke) => self.choked = true,
+                        Some(ChokeCmd::Unchoke) => self.choked = false,
+                        None => break,
+                    }
+                }
+                _ = self.c_tok.cancelled() => { return; }
+            }
+        }
+        self.tor_tx.send(TorrentMessage::RemovePeer(self.addr));
+        self.c_tok.cancel();
+    }
+}
+
+pub(crate) struct PeerReceiver {
+    addr: SocketAddrV4,
     stream: SplitStream<Framed<TcpStream, MessageFramer>>,
     // inflight requests
     inflight: HashMap<u64, OwnedSemaphorePermit>,
@@ -25,52 +197,84 @@ pub(crate) struct Peer {
     // chokes
     choke_tx: Sender<ChokeCmd>,
     tor_tx: Sender<TorrentMessage>,
+    c_tok: CancellationToken,
+    conn_permit: Arc<OwnedSemaphorePermit>,
 }
 
-impl Peer {
-    pub async fn from_addr(
+impl PeerReceiver {
+    fn new(
         addr: SocketAddrV4,
-        info_hash: [u8; 20],
+        stream: SplitStream<Framed<TcpStream, MessageFramer>>,
+        permit_rx: Receiver<(u64, OwnedSemaphorePermit)>,
+        peer_tx: Sender<PeerMessage>,
+        choke_tx: Sender<ChokeCmd>,
         tor_tx: Sender<TorrentMessage>,
-    ) -> anyhow::Result<Self> {
-        let mut conn = TcpStream::connect(addr).await.context("connect to peer")?;
-        let mut handshake = Handshake::new(info_hash, *b"00112233445566778899");
-        // Safety: Handshake is POD with repr(C)
-        let handshake_bytes = handshake.as_bytes_mut();
-        conn.write_all(handshake_bytes)
-            .await
-            .context("write handshake")?;
-        conn.read_exact(handshake_bytes)
-            .await
-            .context("read handshake")?;
-        let handshake = Handshake::ref_from_bytes(handshake_bytes);
-        anyhow::ensure!(handshake.length == 19);
-        anyhow::ensure!(handshake.bittorrent == *b"BitTorrent protocol");
-        let (sink, mut stream) = Framed::new(conn, MessageFramer).split();
-        let msg = stream
-            .next()
-            .await
-            .expect("peer always sends a bitfield")
-            .context("peer message was invalid")?;
-        anyhow::ensure!(msg.typ == MessageType::Bitfield);
-        let (peer_tx, peer_rx) = channel(32);
-        // TODO: what buffer size should be here?
-        let (choke_tx, choke_rx) = channel(16);
-        let (permit_tx, permit_rx) = channel(32);
-        tokio::spawn(async move { send_to_peer(sink, peer_rx, choke_rx, permit_tx) });
-        tor_tx.send(TorrentMessage::AddPeer((
+        c_tok: CancellationToken,
+        conn_permit: Arc<OwnedSemaphorePermit>,
+    ) -> Self {
+        Self {
             addr,
-            BitVec::from_vec(msg.payload),
-            peer_tx.clone(),
-        )));
-        Ok(Self {
             stream,
-            inflight: HashMap::new(),
+            inflight: HashMap::with_capacity(32),
             permit_rx,
             peer_tx,
             choke_tx,
             tor_tx,
-        })
+            c_tok,
+            conn_permit,
+        }
+    }
+
+    // TODO: cancel token on err
+    async fn run(&mut self) {
+        loop {
+            select! {
+                msg = self.stream.next() => {
+                    match msg {
+                        Some(msg) => {
+                            let Ok(msg) = msg else { break; };
+                            match msg.typ {
+                                MessageType::Choke => {
+                                    self.choke_tx.send(ChokeCmd::Choke);
+                                }
+                                MessageType::Unchoke => {
+                                    self.choke_tx.send(ChokeCmd::Unchoke);
+                                }
+                                MessageType::Interested
+                                | MessageType::NotInterested
+                                | MessageType::Request
+                                | MessageType::Cancel => {
+                                    // not allowing request for now
+                                }
+                                MessageType::Have => {
+                                    // TODO: update bitfield
+                                    // TODO: add to list of peers for relevant piece
+                                }
+                                MessageType::Bitfield => { break; }
+                                MessageType::Piece => {
+                                    let piece_response = PieceResponse::ref_from_bytes(&msg.payload[..])
+                                        .expect("always get all `PieceResponse` fields from peer");
+                                    let block_key = to_block_key(piece_response.index(), piece_response.begin());
+                                    if self.inflight.remove(&block_key).is_some() {
+                                        // TODO: pass the block to cache
+                                    }
+                                }
+                            }
+                        }
+                        None => { break; }
+                    }
+                }
+                msg = self.permit_rx.recv() => {
+                    match msg {
+                        Some((block, permit)) => { self.inflight.insert(block, permit); }
+                        None => { break; }
+                    }
+                }
+                _ = self.c_tok.cancelled() => { return; }
+            }
+        }
+        self.tor_tx.send(TorrentMessage::RemovePeer(self.addr));
+        self.c_tok.cancel();
     }
 
     // // shared between both threads
@@ -110,59 +314,6 @@ impl Peer {
     //         }
     //     }
     // }
-
-    pub(crate) async fn receive(&mut self) -> anyhow::Result<()> {
-        loop {
-            select! {
-                msg = self.permit_rx.recv() => {
-                    match msg {
-                        Some((block, permit)) => { self.inflight.insert(block, permit); }
-                        None => { break; }
-                    }
-                }
-                msg = self.stream.next() => {
-                    match msg {
-                        Some(msg) => {
-                            let Ok(msg) = msg else {
-                                break;
-                            };
-                            match msg.typ {
-                                MessageType::Choke => {
-                                    self.choke_tx.send(ChokeCmd::Choke);
-                                }
-                                MessageType::Unchoke => {
-                                    self.choke_tx.send(ChokeCmd::Unchoke);
-                                }
-                                MessageType::Interested
-                                | MessageType::NotInterested
-                                | MessageType::Request
-                                | MessageType::Cancel => {
-                                    // not allowing request for now
-                                }
-                                MessageType::Have => {
-                                    // TODO: update bitfield
-                                    // TODO: add to list of peers for relevant piece
-                                }
-                                MessageType::Bitfield => {
-                                    anyhow::bail!("peer sent bitfield after handshake")
-                                }
-                                MessageType::Piece => {
-                                    let piece_response = PieceResponse::ref_from_bytes(&msg.payload[..])
-                                        .expect("always get all `PieceResponse` fields from peer");
-                                    let block_key = to_block_key(piece_response.index(), piece_response.begin());
-                                    if self.inflight.remove(&block_key).is_some() {
-                                        // TODO: pass the block to cache
-                                    }
-                                }
-                            }
-                        }
-                        None => { break; }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 
     // pub(crate) async fn participate(
     //     &mut self,
@@ -305,11 +456,15 @@ impl Peer {
 }
 
 pub(crate) enum PeerMessage {
-    Message(Message),
-    Shutdown,
+    Block {
+        piece_size: usize,
+        n_blocks: usize,
+        piece_i: usize,
+        block_i: usize,
+    },
 }
 
-enum ChokeCmd {
+pub enum ChokeCmd {
     Choke,
     Unchoke,
 }
@@ -346,37 +501,6 @@ enum ChokeCmd {
 //         drop(permit);
 //     });
 // }
-
-// receives messages and sends them to the peer
-async fn send_to_peer(
-    mut sink: SplitSink<Framed<TcpStream, MessageFramer>, Message>,
-    mut rx: Receiver<PeerMessage>,
-    mut choke_rx: Receiver<ChokeCmd>,
-    permit_tx: Sender<(u64, OwnedSemaphorePermit)>,
-) {
-    let mut choked = false;
-    loop {
-        tokio::select! {
-            msg = rx.recv(), if !choked => {
-                match msg {
-                    Some(msg) => {
-                        match msg {
-
-                        }
-                    }
-                    None => break,
-                }
-            }
-            cmd = choke_rx.recv() => {
-                match cmd {
-                    Some(ChokeCmd::Choke) => choked = true,
-                    Some(ChokeCmd::Unchoke) => choked = false,
-                    None => break,
-                }
-            }
-        }
-    }
-}
 
 #[repr(C)]
 pub struct Handshake {

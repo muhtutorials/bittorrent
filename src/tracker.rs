@@ -1,11 +1,13 @@
-use crate::DotTorrent;
 use crate::State;
+use crate::TorrentMessage;
+use crate::torrent::AnnounceStats;
 use anyhow::{Context, anyhow};
 use hex;
 use serde::de::{Error, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use tokio::sync::oneshot;
 use tokio::time::{self, Duration, Instant};
 
 // Azureus-style peer ID:
@@ -35,13 +37,10 @@ pub struct TrackerRequest {
     // to listen on port 6881 and if that port is taken
     // try 6882, then 6883, etc. and give up after 6889.
     pub port: u16,
-
     // The total amount uploaded so far, encoded in base ten ASCII.
     pub uploaded: usize,
-
     // The total amount downloaded so far, encoded in base ten ASCII.
     pub downloaded: usize,
-
     // The number of bytes this peer still has to download,
     // encoded in base ten ASCII. Note that this can't be
     // computed from downloaded and the file length since
@@ -49,7 +48,6 @@ pub struct TrackerRequest {
     // of the downloaded data failed an integrity check
     // and had to be re-downloaded.
     pub left: usize,
-
     // Setting this to 1 indicates that the client accepts
     // a compact response. The peers list is replaced by
     // a peers string with 6 bytes per peer. The first four
@@ -68,7 +66,6 @@ pub struct TrackerResponse {
     // Interval in seconds that the client should wait
     // between sending regular requests to the tracker.
     pub interval: u64,
-
     // peers value should be a string consisting of multiples of 6 bytes.
     // First 4 bytes are the IP address and last 2 bytes are
     // the port number. All in network (big endian) notation.
@@ -80,20 +77,23 @@ pub struct TrackerResponseErr {
     reason: String,
 }
 
-pub(crate) async fn query_tracker(dot_torrent: &DotTorrent) -> anyhow::Result<TrackerResponse> {
-    let info_hash = dot_torrent.info_hash()?;
+pub(crate) async fn query_tracker(
+    announce: String,
+    info_hash: [u8; 20],
+    stats: AnnounceStats,
+) -> anyhow::Result<TrackerResponse> {
     let request = TrackerRequest {
         port: 6881,
-        uploaded: 0,
-        downloaded: 0,
-        left: dot_torrent.length(),
+        uploaded: stats.uploaded,
+        downloaded: stats.downloaded,
+        left: stats.left,
         compact: 1,
     };
     let url_params =
         serde_urlencoded::to_string(&request).context("urlencode tracker parameters")?;
     let url = format!(
         "{}?{}&info_hash={}&peer_id={}",
-        dot_torrent.announce,
+        announce,
         url_params,
         &url_encode(&info_hash),
         &url_encode(PEER_ID)
@@ -130,36 +130,57 @@ pub(crate) async fn tracker_queries_task(state: State) {
 
 // TODO: maybe refactor it later to be a method on State
 async fn send_queries(state: State) -> Option<Instant> {
+    let mut state_guard = state.get().await;
     let (due_torrents, wait_deadline) = {
-        let mut state = state.get().await;
-        if state.shutdown {
+        if state_guard.shutdown {
             return None;
         }
         let now = Instant::now();
         let mut due_torrents = Vec::new();
         let mut wait_deadline = None;
-        while let Some(&(deadline, info_hash)) = state.intervals.iter().next() {
+        while let Some(&(deadline, info_hash)) = state_guard.intervals.iter().next() {
             if deadline > now {
                 wait_deadline = Some(deadline);
                 break;
             }
-            if let Some(torrent) = state.torrents.get(&info_hash) {
-                let dot_torrent = torrent.dot_torrent.clone();
-                due_torrents.push((info_hash, dot_torrent));
+            state_guard.intervals.remove(&(deadline, info_hash));
+            if let Some(torrent) = state_guard.torrents.get(&info_hash) {
+                due_torrents.push((info_hash, torrent.clone()));
             }
-            state.intervals.remove(&(deadline, info_hash));
         }
         (due_torrents, wait_deadline)
     };
-    for (info_hash, dot_torrent) in due_torrents {
-        match query_tracker(&dot_torrent).await {
+    drop(state_guard);
+    for (info_hash, torrent) in due_torrents {
+        let (tx, rx) = oneshot::channel();
+        if torrent.tx.send(TorrentMessage::Stats(tx)).await.is_err() {
+            eprintln!("`torrent` task for {info_hash:?} is gone; dropping it");
+            let mut state_guard = state.get().await;
+            state_guard.torrents.remove(&info_hash);
+            state_guard.intervals.retain(|(_, ih)| *ih != info_hash);
+            continue;
+        };
+        let Ok(stats) = rx.await else {
+            continue;
+        };
+        match query_tracker(torrent.announce_url.clone(), info_hash, stats).await {
             Ok(TrackerResponse { interval, peers }) => {
-                let mut state = state.get().await;
-                if let Some(torrent) = state.torrents.get_mut(&info_hash) {
-                    state
+                let mut state_guard = state.get().await;
+                let send_ok = match state_guard.torrents.get_mut(&info_hash) {
+                    Some(torrent) => torrent
+                        .tx
+                        .send(TorrentMessage::PeerAddrs(peers))
+                        .await
+                        .is_ok(),
+                    None => false,
+                };
+                if send_ok {
+                    state_guard
                         .intervals
                         .insert((Instant::now() + Duration::from_secs(interval), info_hash));
-                    torrent.send(peers);
+                } else {
+                    state_guard.torrents.remove(&info_hash);
+                    state_guard.intervals.retain(|(_, ih)| *ih != info_hash);
                 }
             }
             Err(err) => {

@@ -1,13 +1,13 @@
 use crate::DotTorrent;
-use crate::Message;
-use crate::Torrent;
+use crate::{Torrent, TorrentMessage, TorrentState};
 use anyhow::bail;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::spawn;
 use tokio::sync::futures::Notified;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{Sender, channel};
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use tokio::time::Instant;
 
@@ -24,15 +24,21 @@ pub(crate) struct Shared {
 pub(crate) struct Inner {
     // ID of the last added torrent
     id: usize,
-    pub(crate) torrents: HashMap<[u8; 20], Sender<Message>>,
+    pub(crate) torrents: HashMap<[u8; 20], TorrentHandle>,
     // Intervals that the client should wait between
     // sending regular requests to the tracker(s).
     pub(crate) intervals: BTreeSet<(Instant, [u8; 20])>,
     pub(crate) shutdown: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct TorrentHandle {
+    pub(crate) announce_url: String,
+    pub(crate) tx: Sender<TorrentMessage>,
+}
+
 impl State {
-    pub(crate) fn new(id: usize, torrents: HashMap<[u8; 20], Sender<Message>>) -> Self {
+    pub(crate) fn new(id: usize, torrents: HashMap<[u8; 20], TorrentHandle>) -> Self {
         let inner = Inner {
             id,
             torrents,
@@ -67,9 +73,15 @@ impl State {
             bail!("torrent already exists");
         }
         let path = PathBuf::from(format!("./{}", dot_torrent.info.name));
-        let torrent = Torrent::new(state.generate_id(), path, dot_torrent)?;
-        state.torrents.insert(info_hash.clone(), torrent);
+        let t_state = TorrentState::new(state.generate_id(), path, dot_torrent)?;
+        let (tx, rx) = channel(1024);
+        let torrent_handle = TorrentHandle {
+            announce_url: t_state.dot_torrent.announce.clone(),
+            tx: tx.clone(),
+        };
+        state.torrents.insert(info_hash.clone(), torrent_handle);
         state.intervals.insert((Instant::now(), info_hash));
+        spawn(async move { Torrent::new(t_state, tx, rx).run().await });
         self.shared.notify.notify_one();
         Ok(())
     }

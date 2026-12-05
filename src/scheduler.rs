@@ -1,47 +1,150 @@
+use crate::BLOCK_SIZE;
 use crate::BitVec;
+use crate::peer::PeerMessage;
+use crate::torrent::PeerHandle;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddrV4;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::select;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::time::{Duration, MissedTickBehavior, interval};
-use tokio::{select, spawn};
 
 pub(crate) struct Scheduler {
-    pieces: BitVec,
-    peers: Peers,
+    pieces: Arc<Mutex<BitVec>>,
+    piece_size: PieceSize,
+    peers: HashMap<SocketAddrV4, (BitVec, Sender<PeerMessage>)>,
     piece_qu: PieceQu,
+    // piece that wasn't completely requested during one tick
+    partial_piece: Option<PartialPiece>,
+    // Blocks that got lost during request.
+    // `HashMap<piece_i, VecDeque<block_i>>`
+    retry_blocks: HashMap<usize, VecDeque<usize>>,
+    // Order in which pieces should be retried.
+    // `VecDeque<piece_i>`
+    retry_order: VecDeque<usize>,
+    rx: Receiver<SchedulerMessage>,
 }
 
 impl Scheduler {
-    pub(crate) fn new(pieces: BitVec) -> Self {
-        let peers = Arc::new(Mutex::new(HashMap::new()));
+    pub(crate) fn new(
+        pieces: Arc<Mutex<BitVec>>,
+        piece_size: PieceSize,
+        rx: Receiver<SchedulerMessage>,
+    ) -> Self {
         Self {
             pieces,
-            peers,
+            piece_size,
+            peers: HashMap::new(),
             piece_qu: PieceQu::new(),
+            partial_piece: None,
+            retry_blocks: HashMap::new(),
+            retry_order: VecDeque::new(),
+            rx,
         }
     }
 
-    pub(crate) async fn run(mut self, mut rx: Receiver<SchedulerMessage>) {
+    pub(crate) async fn run(mut self) {
         let mut tick = interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                msg = rx.recv() => match msg {
-                    Some(m) => self.handle_message(m),
-                    None => break, // all senders dropped
+            select! {
+                msg = self.rx.recv() => match msg {
+                    Some(m) => self.handle_message(m).await,
+                    None => { return; }, // all senders dropped
                 },
-                _ = tick.tick() => self.request_pieces(),
+                _ = tick.tick() => { self.request_pieces().await; },
             }
         }
     }
 
-    fn handle_message(&mut self, msg: SchedulerMessage) {}
+    async fn handle_message(&mut self, msg: SchedulerMessage) {
+        match msg {
+            SchedulerMessage::AddPeer(peer) => {
+                let pieces = self.pieces.lock().unwrap();
+                peer.bit_field
+                    .ones()
+                    .filter(|&piece_i| !pieces.has(piece_i))
+                    .for_each(|piece_i| self.piece_qu.add(piece_i));
+                self.peers.insert(peer.addr, (peer.bit_field, peer.tx));
+            }
+            SchedulerMessage::RemovePeer(addr) => {
+                if let Some((bit_field, _)) = self.peers.remove(&addr) {
+                    let pieces = self.pieces.lock().unwrap();
+                    bit_field
+                        .ones()
+                        .filter(|&piece_i| !pieces.has(piece_i))
+                        .for_each(|piece_i| self.piece_qu.remove(piece_i));
+                };
+            }
+            SchedulerMessage::Have(addr, piece_i) => {
+                if let Some((bit_field, _)) = self.peers.get_mut(&addr) {
+                    bit_field.set(piece_i);
+                    self.piece_qu.add(piece_i);
+                };
+            }
+        }
+    }
 
-    fn request_pieces(&mut self) {
-        self.piece_qu.pop_piece()
+    // TODO: drain partial piece and retry blocks
+    async fn request_pieces(&mut self) {
+        let mut dead_peers = Vec::new();
+        let max_blocks_sent = 32 * self.peers.len();
+        let mut blocks_sent = 0;
+        let max_fulls = self.peers.len();
+        let mut fulls = 0;
+        'piece_loop: while let Some(piece_i) = self.piece_qu.pop() {
+            let mut peer_list = Vec::with_capacity(self.peers.len());
+            for (addr, (bit_field, tx)) in &self.peers {
+                if bit_field.has(piece_i) {
+                    peer_list.push((addr, tx));
+                }
+            }
+            let piece_size = self.piece_size.calculate(piece_i);
+            let n_blocks = (piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            let mut blocks: VecDeque<usize> = (0..n_blocks).collect();
+            'peer_loop: for (addr, tx) in peer_list {
+                loop {
+                    let Some(block_i) = blocks.pop_front() else {
+                        continue 'piece_loop;
+                    };
+                    let msg = PeerMessage::Block {
+                        piece_size,
+                        n_blocks,
+                        piece_i,
+                        block_i,
+                    };
+                    match tx.try_send(msg) {
+                        Ok(_) => {
+                            blocks_sent += 1;
+                            if blocks_sent >= max_blocks_sent {
+                                self.partial_piece = Some(PartialPiece { piece_i, blocks });
+                                break 'piece_loop;
+                            }
+                        }
+                        Err(TrySendError::Full(_)) => {
+                            blocks.push_front(block_i);
+                            fulls += 1;
+                            if fulls >= max_fulls {
+                                self.partial_piece = Some(PartialPiece { piece_i, blocks });
+                                break 'piece_loop;
+                            }
+                            // Peer is full, try the next one.
+                            continue 'peer_loop;
+                        }
+                        Err(TrySendError::Closed(_)) => {
+                            blocks.push_front(block_i);
+                            dead_peers.push(addr.clone());
+                            continue 'peer_loop;
+                        }
+                    }
+                }
+            }
+        }
+        for addr in dead_peers {
+            self.peers.remove(&addr);
+        }
     }
 }
 
@@ -74,11 +177,10 @@ impl Scheduler {
 // }
 
 pub(crate) enum SchedulerMessage {
-    Peer(SocketAddrV4, BitVec, Sender<usize>),
+    AddPeer(PeerHandle),
+    RemovePeer(SocketAddrV4),
     Have(SocketAddrV4, usize),
 }
-
-type Peers = Arc<Mutex<HashMap<SocketAddrV4, (BitVec, Sender<usize>)>>>;
 
 struct PieceQu {
     buckets: Vec<HashSet<usize>>,
@@ -132,21 +234,24 @@ impl PieceQu {
                     let new_bucket_i = bucket_i - 1;
                     entry.insert(new_bucket_i);
                     self.buckets[new_bucket_i].insert(piece_i);
+                    self.min_bucket = self.min_bucket.min(new_bucket_i);
                 } else {
                     entry.remove();
                 }
                 self.buckets[bucket_i].remove(&piece_i);
             }
             Entry::Vacant(_) => {
-                // TODO: what is the correct way to handle this case?
-                println!("PieceQu::remove: `piece_i` is not in the `bucket_of`");
+                debug_assert!(
+                    false,
+                    "PieceQu::remove: `piece_i` is not in the `bucket_of`"
+                );
             }
         }
     }
 
     fn pop(&mut self) -> Option<usize> {
         // Lazily advance min_bucket past empty buckets.
-        while self.min_bucket < self.buckets.len() && self.buckets[self.min_bucket].is_empty() {
+        while self.buckets[self.min_bucket].is_empty() && self.min_bucket < self.buckets.len() {
             self.min_bucket += 1;
         }
         if self.min_bucket >= self.buckets.len() {
@@ -169,3 +274,25 @@ impl PieceQu {
 //     mark block done
 //     if piece fully received: verify hash, mark complete/failed
 //     scheduler.notify(peer)           # peer will request another block
+
+pub(crate) struct PieceSize {
+    pub(crate) tor_len: usize,
+    pub(crate) piece_len: usize,
+    pub(crate) piece_count: usize,
+}
+
+impl PieceSize {
+    fn calculate(&self, piece_i: usize) -> usize {
+        if piece_i == self.piece_count - 1 {
+            // calculates last piece's length
+            self.tor_len % self.piece_len
+        } else {
+            self.piece_len
+        }
+    }
+}
+
+struct PartialPiece {
+    piece_i: usize,
+    blocks: VecDeque<usize>,
+}

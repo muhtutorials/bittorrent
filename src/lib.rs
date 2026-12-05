@@ -1,9 +1,8 @@
 pub mod bit_vec;
 pub(crate) use bit_vec::BitVec;
 
-pub mod scheduler;
-
 pub mod cache;
+pub mod scheduler;
 
 pub mod client;
 pub use client::Client;
@@ -15,12 +14,11 @@ pub mod dot_torrent;
 pub(crate) use dot_torrent::DotTorrent;
 
 pub mod torrent;
-pub(crate) use torrent::Torrent;
+pub(crate) use torrent::{Torrent, TorrentMessage, TorrentSnapshot, TorrentState};
 
 pub mod ipc;
 pub mod lru_cache;
 pub mod peer;
-pub mod piece;
 
 pub mod state;
 pub(crate) use state::State;
