@@ -21,7 +21,11 @@ impl Client {
     pub async fn new() -> anyhow::Result<Self> {
         let db = FileDB::open(PathBuf::from("db.json")).await?;
         let id = db.id();
-        let snapshot_list: Vec<TorrentSnapshot> = serde_json::from_slice(db.data())?;
+        let snapshot_list: Vec<TorrentSnapshot> = if db.data().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_slice(db.data())?
+        };
         let mut torrents = HashMap::with_capacity(snapshot_list.len());
         for snapshot in snapshot_list {
             // TODO: not sure about the size
@@ -43,8 +47,10 @@ impl Client {
     }
 
     pub async fn run(&self) {
-        tokio::spawn(tracker_queries_task(self.state.clone()));
-        tokio::spawn(ipc_server(self.state.clone()));
+        let state_clone_1 = self.state.clone();
+        let state_clone_2 = self.state.clone();
+        tokio::spawn(async move { tracker_queries_task(state_clone_1).await });
+        tokio::spawn(async move { ipc_server(state_clone_2).await });
         loop {
             let Ok((conn, addr)) = self.listener.accept().await else {
                 continue;
@@ -54,15 +60,6 @@ impl Client {
     }
 
     async fn handle_conn(&self, conn: TcpStream, addr: SocketAddr) {}
-
-    async fn download_torrents(&self) {
-        let torrents = &self.state.get().await.torrents;
-        for torrent in torrents.values() {
-            // if !torrent.finished {
-            //     tokio::spawn(async move {})
-            // }
-        }
-    }
 }
 
 async fn connect_to_available_port(base_port: u16, max_attempts: u16) -> io::Result<TcpListener> {

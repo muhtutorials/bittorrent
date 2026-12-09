@@ -1,7 +1,6 @@
-use anyhow::anyhow;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BitVec {
     bytes: Vec<u8>,
     // number of used bits
@@ -24,37 +23,31 @@ impl BitVec {
         }
     }
 
-    pub(crate) fn set(&mut self, index: usize) -> anyhow::Result<()> {
-        if index >= self.n_bits {
-            return Err(anyhow!("bit index is out of range"));
-        }
+    pub fn set(&mut self, index: usize) -> Result<(), OutOfRange> {
+        self.validate_index(index)?;
         let byte_i = index / 8;
         let bit_i = index % 8;
         self.bytes[byte_i] |= 0b1000_0000 >> bit_i;
         Ok(())
     }
 
-    pub(crate) fn unset(&mut self, index: usize) -> anyhow::Result<()> {
-        if index >= self.n_bits {
-            return Err(anyhow!("bit index is out of range"));
-        }
+    pub fn unset(&mut self, index: usize) -> Result<(), OutOfRange> {
+        self.validate_index(index)?;
         let byte_i = index / 8;
         let bit_i = index % 8;
         self.bytes[byte_i] &= !(0b1000_0000 >> bit_i);
         Ok(())
     }
 
-    pub(crate) fn toggle(&mut self, index: usize) -> anyhow::Result<()> {
-        if index >= self.n_bits {
-            return Err(anyhow!("bit index is out of range"));
-        }
+    pub fn toggle(&mut self, index: usize) -> Result<(), OutOfRange> {
+        self.validate_index(index)?;
         let byte_i = index / 8;
         let bit_i = index % 8;
         self.bytes[byte_i] ^= 0b1000_0000 >> bit_i;
         Ok(())
     }
 
-    pub(crate) fn has(&self, index: usize) -> bool {
+    pub fn has(&self, index: usize) -> bool {
         // 2 = 20 / 8 (2 is third byte)
         let byte_i = index / 8;
         // bit's index from high bit to low
@@ -66,7 +59,7 @@ impl BitVec {
         byte & 0b1000_0000 >> bit_i != 0
     }
 
-    pub(crate) fn ones(&self) -> impl Iterator<Item = usize> {
+    pub fn ones(&self) -> impl Iterator<Item = usize> {
         // iterates bytes
         self.bytes.iter().enumerate().flat_map(|(byte_i, byte)| {
             // iterates bits
@@ -82,7 +75,7 @@ impl BitVec {
         })
     }
 
-    pub(crate) fn zeros(&self) -> impl Iterator<Item = usize> {
+    pub fn zeros(&self) -> impl Iterator<Item = usize> {
         self.bytes
             .iter()
             .enumerate()
@@ -99,19 +92,29 @@ impl BitVec {
     }
 
     // gets index of first zero and make this zero a one
-    pub(crate) fn pop_front_zero(&mut self) -> Option<usize> {
+    pub fn pop_front_zero(&mut self) -> Option<usize> {
         let index = self.zeros().next()?;
-        self.set(index);
+        _ = self.set(index);
         Some(index)
     }
 
-    pub(crate) fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> bool {
         self.zeros().next().is_none()
     }
 
     // number of elements which `BitVec` contains
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.n_bits
+    }
+
+    fn validate_index(&self, index: usize) -> Result<(), OutOfRange> {
+        if index >= self.n_bits {
+            return Err(OutOfRange {
+                index,
+                len: self.size(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -149,6 +152,24 @@ impl Iterator for BitVecIter {
         Some(byte & mask != 0)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutOfRange {
+    pub index: usize,
+    pub len: usize,
+}
+
+impl std::fmt::Display for OutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bit index {} is out of range (len {})",
+            self.index, self.len
+        )
+    }
+}
+
+impl std::error::Error for OutOfRange {}
 
 #[cfg(test)]
 mod tests {

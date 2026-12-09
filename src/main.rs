@@ -8,7 +8,7 @@ async fn main() -> anyhow::Result<()> {
     match args.command {
         None => {
             let client = Client::new().await?;
-            client.run();
+            client.run().await;
         }
         Some(cmd) => handle_cli_cmd(cmd).await?,
     }

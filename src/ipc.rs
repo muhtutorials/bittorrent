@@ -11,7 +11,7 @@ use {
     tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
 };
 
-const SOCKET_NAME: &str = "torrent";
+const SOCKET_NAME: &str = "torrent_client";
 
 #[derive(Debug, Parser)]
 pub struct Args {
@@ -32,17 +32,6 @@ pub(crate) async fn ipc_server(state: State) -> anyhow::Result<()> {
     let name = SOCKET_NAME.to_ns_name::<GenericNamespaced>()?;
     let listener = match ListenerOptions::new().name(name).create_tokio() {
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-            // When a program that uses a file-type socket name terminates
-            // its socket server without deleting the file, a "corpse socket"
-            // remains, which can neither be connected to nor reused by a new
-            // listener. Normally, Interprocess takes care of this on affected
-            // platforms by deleting the socket file when the listener is
-            // dropped. (This is vulnerable to all sorts of races and thus can
-            // be disabled.)
-            //
-            // In a real program, instead of leaving it up to the user
-            // to perform cleanup, one would use the .try_overwrite(true)
-            // listener option to try to replace the socket.
             eprintln!(
                 "Error: could not start server because the socket file is \
                     occupied. Please check if {SOCKET_NAME} is in use by another \
@@ -52,7 +41,6 @@ pub(crate) async fn ipc_server(state: State) -> anyhow::Result<()> {
         }
         result => result?,
     };
-    // This is a good place to inform clients that the server is ready.
     eprintln!("Server running at {SOCKET_NAME}");
     loop {
         let conn = match listener.accept().await {
@@ -63,13 +51,7 @@ pub(crate) async fn ipc_server(state: State) -> anyhow::Result<()> {
             }
         };
         let state_clone = state.clone();
-        // Spawn new parallel asynchronous tasks onto the Tokio runtime and
-        // hand the connection over to them so that multiple clients could be
-        // processed simultaneously in a lightweight fashion.
         tokio::spawn(async move {
-            // The outer match processes errors that happen when we're
-            // connecting to something. The inner if-let processes errors
-            // that happen during the connection.
             if let Err(e) = handle_conn(conn, state_clone).await {
                 eprintln!("Error while handling connection: {e}");
             }

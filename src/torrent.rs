@@ -3,22 +3,21 @@ use crate::DotTorrent;
 use crate::peer::{PeerMessage, peer_from_addr};
 use crate::scheduler::{PieceSize, Scheduler, SchedulerMessage};
 use crate::tracker::PeerAddrs;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::sync::oneshot;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::{select, spawn};
 
 const MAX_CONNS: usize = 5;
 
 pub(crate) struct Torrent {
     state: TorrentState,
-    tx: Sender<TorrentMessage>,
     rx: Receiver<TorrentMessage>,
     routes: Routes,
 }
@@ -43,13 +42,8 @@ impl Torrent {
         });
         let bit_field = state.pieces.clone();
         let (peer_connector_tx, peer_connector_rx) = channel(1024);
-        let mut pc = PeerConnector::new(
-            state.info_hash,
-            bit_field,
-            MAX_CONNS,
-            peer_connector_rx,
-            tx.clone(),
-        );
+        let mut pc =
+            PeerConnector::new(state.info_hash, bit_field, MAX_CONNS, peer_connector_rx, tx);
         spawn(async move {
             pc.run().await;
         });
@@ -57,12 +51,7 @@ impl Torrent {
             scheduler: scheduler_tx,
             peer_connector: peer_connector_tx,
         };
-        Self {
-            state,
-            tx,
-            rx,
-            routes,
-        }
+        Self { state, rx, routes }
     }
 
     pub(crate) async fn run(&mut self) {
@@ -70,29 +59,66 @@ impl Torrent {
             match msg {
                 // TODO: maybe eliminate this branch and send directly
                 TorrentMessage::PeerAddrs(addrs) => {
-                    self.routes.peer_connector.send(addrs);
+                    if self.routes.peer_connector.send(addrs).await.is_err() {
+                        println!("`peer_connector` gone; torrent exiting");
+                        return;
+                    };
                 }
                 TorrentMessage::AddPeer(peer) => {
-                    self.routes.scheduler.send(SchedulerMessage::AddPeer(peer));
+                    if self
+                        .routes
+                        .scheduler
+                        .send(SchedulerMessage::AddPeer(peer))
+                        .await
+                        .is_err()
+                    {
+                        println!("`scheduler` gone; torrent exiting");
+                        return;
+                    };
                 }
                 TorrentMessage::RemovePeer(addr) => {
-                    self.routes
+                    if self
+                        .routes
                         .scheduler
-                        .send(SchedulerMessage::RemovePeer(addr));
+                        .send(SchedulerMessage::RemovePeer(addr))
+                        .await
+                        .is_err()
+                    {
+                        println!("`scheduler` gone; torrent exiting");
+                        return;
+                    };
+                }
+                TorrentMessage::Have(addr, piece_i) => {
+                    if self
+                        .routes
+                        .scheduler
+                        .send(SchedulerMessage::Have(addr, piece_i))
+                        .await
+                        .is_err()
+                    {
+                        println!("`scheduler` gone; torrent exiting");
+                        return;
+                    };
                 }
                 TorrentMessage::Stats(tx) => {
-                    tx.send(AnnounceStats {
-                        uploaded: self.state.uploaded.load(Ordering::Relaxed),
-                        downloaded: self.state.downloaded.load(Ordering::Relaxed),
-                        left: self.state.left.load(Ordering::Relaxed),
-                    });
+                    if tx
+                        .send(AnnounceStats {
+                            uploaded: self.state.uploaded.load(Ordering::Relaxed),
+                            downloaded: self.state.downloaded.load(Ordering::Relaxed),
+                            left: self.state.left.load(Ordering::Relaxed),
+                        })
+                        .is_err()
+                    {
+                        println!("`tracker_queries_task` gone; torrent exiting");
+                        return;
+                    };
                 }
             }
         }
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct TorrentSnapshot {
     pub(crate) id: usize,
     pub(crate) path: PathBuf,
@@ -156,8 +182,8 @@ impl TorrentState {
         })
     }
 
-    pub(crate) fn to_snapshot(&self) -> TorrentSnapshot {
-        let pieces = self.pieces.lock().unwrap().to_owned();
+    pub(crate) async fn to_snapshot(&self) -> TorrentSnapshot {
+        let pieces = self.pieces.lock().await.to_owned();
         TorrentSnapshot {
             id: self.id,
             path: self.path.clone(),
@@ -173,23 +199,24 @@ impl TorrentState {
     }
 }
 
-pub enum TorrentMessage {
+pub(crate) enum TorrentMessage {
     PeerAddrs(PeerAddrs),
     AddPeer(PeerHandle),
     RemovePeer(SocketAddrV4),
+    Have(SocketAddrV4, usize),
     Stats(oneshot::Sender<AnnounceStats>),
 }
 
-pub struct PeerHandle {
-    pub addr: SocketAddrV4,
-    pub bit_field: BitVec,
-    pub tx: Sender<PeerMessage>,
+pub(crate) struct PeerHandle {
+    pub(crate) addr: SocketAddrV4,
+    pub(crate) bit_field: BitVec,
+    pub(crate) tx: Sender<PeerMessage>,
 }
 
-pub struct AnnounceStats {
-    pub uploaded: usize,
-    pub downloaded: usize,
-    pub left: usize,
+pub(crate) struct AnnounceStats {
+    pub(crate) uploaded: usize,
+    pub(crate) downloaded: usize,
+    pub(crate) left: usize,
 }
 
 struct PeerConnector {
@@ -237,7 +264,7 @@ impl PeerConnector {
                     let tor_tx = self.tor_tx.clone();
                     spawn(async move {
                         if let Err(err) = peer_from_addr(addr, info_hash, bit_field, tor_tx, permit).await {
-                            // TODO: log error or do something else
+                            eprintln!("PeerConnector::run: {err}");
                         };
                     });
                 }

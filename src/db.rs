@@ -30,15 +30,19 @@ impl FileDB {
                 config_path.set_file_name(format!("config_{}", file_name));
                 config_path
             })
-            .context("could not create config file path")?;
+            .context("`FileDB::open` could not create config file path")?;
         let mut config_file = OpenOptions::new()
-            .create(true)
             .read(true)
+            .write(true)
+            .create(true)
             .open(&config_path)
             .await
-            .context(format!("couldn't open `{}`", config_path.display()))?;
+            .context(format!(
+                "`FileDB::open` couldn't open `{}`",
+                config_path.display()
+            ))?;
         let mut buf = Vec::new();
-        config_file.read(&mut buf).await?;
+        config_file.read_to_end(&mut buf).await?;
         let mut config;
         let mut checksum_unset = false;
         if buf.len() == 0 {
@@ -51,16 +55,14 @@ impl FileDB {
             config = serde_json::from_slice(&buf)?;
         }
         let mut file = OpenOptions::new()
-            .create(true)
             .read(true)
+            .write(true)
+            .create(true)
             .open(&path)
             .await
             .context(format!("couldn't open `{}`", path.display()))?;
         buf.clear();
-        file.read(&mut buf).await?;
-        if buf.len() == 0 {
-            buf.extend("{}\n".as_bytes());
-        }
+        file.read_to_end(&mut buf).await?;
         if checksum_unset {
             config.checksum = Sha256::digest(&buf).into();
         }

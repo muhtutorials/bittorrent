@@ -5,11 +5,21 @@ use crate::torrent::PeerHandle;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddrV4;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::select;
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
 use tokio::time::{Duration, MissedTickBehavior, interval};
+
+// for each peer:
+//     while peer.pipeline not full:
+//     block = scheduler.pick_next_block(peer)
+//     peer.request(block)          # may belong to ANY in-progress piece
+//
+// on block received from peer:
+//     mark block done
+//     if piece fully received: verify hash, mark complete/failed
+//     scheduler.notify(peer)           # peer will request another block
 
 pub(crate) struct Scheduler {
     pieces: Arc<Mutex<BitVec>>,
@@ -62,7 +72,7 @@ impl Scheduler {
     async fn handle_message(&mut self, msg: SchedulerMessage) {
         match msg {
             SchedulerMessage::AddPeer(peer) => {
-                let pieces = self.pieces.lock().unwrap();
+                let pieces = self.pieces.lock().await;
                 peer.bit_field
                     .ones()
                     .filter(|&piece_i| !pieces.has(piece_i))
@@ -71,7 +81,7 @@ impl Scheduler {
             }
             SchedulerMessage::RemovePeer(addr) => {
                 if let Some((bit_field, _)) = self.peers.remove(&addr) {
-                    let pieces = self.pieces.lock().unwrap();
+                    let pieces = self.pieces.lock().await;
                     bit_field
                         .ones()
                         .filter(|&piece_i| !pieces.has(piece_i))
@@ -80,7 +90,9 @@ impl Scheduler {
             }
             SchedulerMessage::Have(addr, piece_i) => {
                 if let Some((bit_field, _)) = self.peers.get_mut(&addr) {
-                    bit_field.set(piece_i);
+                    if bit_field.has(piece_i) || bit_field.set(piece_i).is_err() {
+                        return;
+                    };
                     self.piece_qu.add(piece_i);
                 };
             }
@@ -147,34 +159,6 @@ impl Scheduler {
         }
     }
 }
-
-// async fn scheduler_task(mut s: Scheduler, rx: Receiver<SchedulerMessage>) {
-//     let mut ticker = tokio::time::interval(Duration::from_millis(100));
-//     loop {
-//         tokio::select! {
-//             msg = rx.recv() => match msg {
-//                 Some(SchedulerMessage::Have(addr, idx)) => {
-//                     s.piece_qu.add_availability(idx, addr); // update rarity in place
-//                 }
-//                 Some(SchedulerMessage::Done(idx)) => {
-//                     s.piece_qu.remove(idx);                  // no longer needed
-//                 }
-//                 Some(SchedulerMessage::Peer((addr, bv, tx))) => {
-//                     s.on_peer(addr, bv, tx);
-//                 }
-//                 None => break,
-//             },
-//             _ = ticker.tick() => {
-//                 // pop from the rarity queue and hand out requests
-//                 while let Some((idx, peer)) = s.piece_qu.pop_rarest_available() {
-//                     if let Some(tx) = s.peers.lock().unwrap().get(&peer) {
-//                         let _ = tx.send(idx); // non-blocking send to peer thread
-//                     }
-//                 }
-//             }
-//         }
-//     }
-// }
 
 pub(crate) enum SchedulerMessage {
     AddPeer(PeerHandle),
@@ -264,16 +248,6 @@ impl PieceQu {
         Some(piece_i)
     }
 }
-
-// for each peer:
-//     while peer.pipeline not full:
-//     block = scheduler.pick_next_block(peer)
-//     peer.request(block)          # may belong to ANY in-progress piece
-//
-// on block received from peer:
-//     mark block done
-//     if piece fully received: verify hash, mark complete/failed
-//     scheduler.notify(peer)           # peer will request another block
 
 pub(crate) struct PieceSize {
     pub(crate) tor_len: usize,

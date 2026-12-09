@@ -5,7 +5,7 @@ use sha1::{Digest, Sha1};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DotTorrent {
     // URL of the tracker
     pub announce: String,
@@ -36,6 +36,7 @@ impl DotTorrent {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn print_tree(&self) {
         println!("torrent tree:");
         match &self.info.key {
